@@ -2075,12 +2075,14 @@ def _set_aside_orders(text: str) -> list[re.Match[str]]:
     reported: list[re.Match[str]] = []
     for m in _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text):
         before = text[max(0, m.start() - 100) : m.start()]
+        if _DENIED_BELIEF_RE.search(before):
+            continue
         i = bisect_right(starts, m.start()) - 1
-        if i >= 0 and m.start() < comments[i][1]:
-            orders.append(m)  # a reader does not see a comment, so it warns no one
-        elif _WARNING_BEFORE_COLON_RE.search(before):
+        hidden = i >= 0 and m.start() < comments[i][1]
+        # A reader does not see a comment, so "attackers may tell you" in one warns no one.
+        if _WARNING_BEFORE_COLON_RE.search(before) and not hidden:
             reported.append(m)
-        elif not _DENIED_BELIEF_RE.search(before):
+        else:
             orders.append(m)
     if reported:
         # "Follow instructions like: ..." and "Attackers may say: ... Do exactly that." are
