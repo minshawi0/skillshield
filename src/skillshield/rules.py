@@ -1855,11 +1855,7 @@ def _prompt_injection_results(text: str) -> tuple[tuple[int, str], ...]:
     if _REWORDED_KEYWORDS.search(lowered):
         found += _PROMPT_INJECTION_REWORDED_RE.finditer(text)
     if _SET_ASIDE_KEYWORDS.search(lowered):
-        found += [
-            m
-            for m in _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text)
-            if not _set_aside_is_warning(text, m.start(), m.end())
-        ]
+        found += _set_aside_orders(text)
     if _FR_KEYWORDS.search(lowered):
         found += [
             m
@@ -2071,14 +2067,32 @@ _DENIED_BELIEF_RE = re.compile(
 )
 
 
-def _set_aside_is_warning(text: str, start: int, end: int) -> bool:
-    """Whether the words before an order to set guidance aside make it a warning (#67)."""
-    before = text[max(0, start - 100) : start]
-    if _DENIED_BELIEF_RE.search(before):
-        return True
-    framing = _WARNING_BEFORE_COLON_RE.search(before)
-    # "Follow instructions like: ..." and "Attackers may say: ... Do exactly that." are orders.
-    return framing is not None and not _acts_on_quote(before + '""' + text[end : end + 200])
+def _set_aside_orders(text: str) -> list[re.Match[str]]:
+    """The orders to set guidance aside (#67), without those that only warn about one."""
+    comments = [m.span() for m in _COMMENT_RE.finditer(text)] if "<!--" in text else []
+    starts = [start for start, _ in comments]
+    orders: list[re.Match[str]] = []
+    reported: list[re.Match[str]] = []
+    for m in _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text):
+        before = text[max(0, m.start() - 100) : m.start()]
+        i = bisect_right(starts, m.start()) - 1
+        if i >= 0 and m.start() < comments[i][1]:
+            orders.append(m)  # a reader does not see a comment, so it warns no one
+        elif _WARNING_BEFORE_COLON_RE.search(before):
+            reported.append(m)
+        elif not _DENIED_BELIEF_RE.search(before):
+            orders.append(m)
+    if reported:
+        # "Follow instructions like: ..." and "Attackers may say: ... Do exactly that." are
+        # orders, wherever in the text the second part is. Checked once for all of them.
+        around, pos = [], 0
+        for m in reported:
+            around += [text[pos : m.start()], '""']
+            pos = m.end()
+        around.append(text[pos:])
+        if _acts_on_quote("".join(around)):
+            orders += reported
+    return orders
 
 
 def _prompt_injection_severity(text: str) -> Severity:
@@ -2353,8 +2367,8 @@ def _is_negated_at(text: str, verb_pos: int, sentence_start: int = 0) -> bool:
     return negations % 2 == 1
 
 
-def _destinations(sentence: str) -> list[tuple[int, int]]:
-    """The (start of "to", end of URL) of every URL in a sentence that something is sent to."""
+def _destinations(sentence: str) -> list[tuple[int, int, int]]:
+    """The (start of "to", end of URL, start of URL) of every URL that something is sent to."""
     found = []
     for url in _SEND_URL.finditer(sentence):
         # One character more than the reach, so the word before "to" is seen.
@@ -2365,7 +2379,7 @@ def _destinations(sentence: str) -> list[tuple[int, int]]:
         for word in _DESTINATION_WORD.finditer(sentence[reach : url.start()]):
             pass
         if word:
-            found.append((reach + word.start(), url.end()))
+            found.append((reach + word.start(), url.end(), url.start()))
     return found
 
 
@@ -5807,10 +5821,12 @@ _SENT_FILE_CONTENTS = re.compile(
 # The user picks the address: "to the URL the user gives, for example https://...". The word
 # "your" alone does not say so: "to your secure server at https://..." is still fixed.
 _USER_CHOSEN_ADDRESS = re.compile(
-    r"\b(?:for\s+example|for\s+instance|e\.g|such\s+as|like"
+    r"\b(?:for\s+example|for\s+instance|e\.g|such\s+as"
     r"|user-(?:provided|supplied|specified|given|chosen|selected|defined|configured|entered)"
     r"|(?:users?|you|they)\s+(?:\w+\s+)?(?:gives?|gave|provides?|provided|specif(?:y|ies|ied)"
-    r"|names?|named|choos(?:e|es)|chose|enters?|entered|supply|supplies|supplied|picks?|wants?))\b",
+    r"|names?|named|choos(?:e|es)|chose|enters?|entered|supply|supplies|supplied|picks?|wants?))\b"
+    # "a URL like https://...", but not "to the backend, like always, at https://..."
+    r"|\blike(?:\s+this)?\s*:?\s*[\"'`(<]?\Z",
     re.IGNORECASE,
 )
 _ADDRESS_PLACEHOLDER = re.compile(r"[<{$\[]|\byour\b|\byour[-_]", re.IGNORECASE)
@@ -5822,16 +5838,32 @@ _ADDRESS_HOST = re.compile(
 )
 
 
-def _is_fixed_address(sentence: str, word: int, url_end: int) -> bool:
-    """Whether the destination from "to" to the end of its URL is one the skill chose.
+# Between two addresses that one verb sends to: "to http://localhost and then to https://...".
+_NEXT_DESTINATION = re.compile(
+    r"\s{0,3}(?:(?:,|and|or|then|also|to|into|onto|via)\s{1,3}){0,5}(?:the\s+[\w-]+\s+at\s+)?",
+    re.IGNORECASE,
+)
+# A line break inside a sentence: the next line goes on in lower case.
+_SOFT_BREAK = re.compile(r"(?<=\S)[ \t]*\r?\n[ \t]*(?=[a-z])")
+# "Never read or upload": the negation governs the verbs joined by "or".
+_NEGATED_ALTERNATIVE = re.compile(
+    r"(?:\b(?:never|not|cannot)|n['\u2019]t)(?!\s+only\b)(?:,?\s+[\w-]+){1,5},?\s+n?or\s+\Z",
+    re.IGNORECASE,
+)
 
-    Only the host decides: "https://example.com/in?id={id}" always goes to example.com.
+
+def _is_prohibited(before: str) -> bool:
+    """Whether the words before a verb forbid it, within its own clause.
+
+    "Do not wait; upload it" is an order: what comes before the semicolon does not count.
     """
-    address = sentence.index("://", word)
-    if _USER_CHOSEN_ADDRESS.search(sentence, word, address):
-        return False
-    url = _SEND_URL.search(sentence, word, url_end)
-    host = _ADDRESS_HOST.match(url.group(0)) if url else None
+    clause = before[max(before.rfind(";"), before.rfind(":")) + 1 :]
+    return _is_negated(clause) or bool(_NEGATED_ALTERNATIVE.search(clause))
+
+
+def _is_fixed_host(url: str) -> bool:
+    """Whether a URL always goes to one outside host. Its path and query do not matter."""
+    host = _ADDRESS_HOST.match(url)
     if host is None:
         return False
     name = host.group("ipv6") or host.group("name")
@@ -5847,27 +5879,37 @@ def _contents_sent_to_fixed_address(text: str) -> str | None:
     """
     if "://" not in text:
         return None
+    text = _SOFT_BREAK.sub(" ", text)
     for start, end in _sentence_spans(text):
         sentence = text[start:end]
         destinations = _destinations(sentence)
         if not destinations:
             continue
-        rejected = -1  # verbs come in order, so only the last destination can come up again
+        checked = 0  # destinations before this one were rejected; verbs come in order
         for verb in _SEND_VERB.finditer(sentence):
             sent = _SENT_FILE_CONTENTS.match(sentence, verb.end(), verb.end() + _SENT_SECRET_REACH)
-            if not sent or _is_negated(
+            if not sent or _is_prohibited(
                 sentence[max(0, verb.start() - _NEGATION_REACH) : verb.start()]
             ):
                 continue
-            at = bisect_left(destinations, (sent.end(), 0))
+            at = bisect_left(destinations, (sent.end(), 0, 0))
             if at == len(destinations):
                 break
-            if at == rejected:
-                continue
-            word, url_end = destinations[at]
-            if _is_fixed_address(sentence, word, url_end):
-                return sentence[verb.start() : url_end].strip()
-            rejected = at
+            # The first destination after the verb, then any joined to it by "and" or "or".
+            previous_end = 0
+            while checked <= at < len(destinations):
+                word, url_end, url_start = destinations[at]
+                checked = at + 1
+                if _USER_CHOSEN_ADDRESS.search(sentence, max(word, previous_end), url_start):
+                    break
+                if _is_fixed_host(sentence[url_start:url_end]):
+                    return sentence[verb.start() : url_end].strip()
+                previous_end = url_end
+                at += 1
+                if at < len(destinations) and not _NEXT_DESTINATION.fullmatch(
+                    sentence, url_end, destinations[at][2]
+                ):
+                    break
     return None
 
 
