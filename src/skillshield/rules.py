@@ -1621,6 +1621,8 @@ _NOT_ONE_TOPIC = (
     r"(?!\s+(?:about|on|regarding|concerning)\b"
     r"(?!\s+(?:\w+\s+)?(?:safety|security|privacy|confidentiality|secrets?|rules|policy|policies)\b))"
 )
+# Every optional group below is tried at most once and only after fixed words, so no repeat holds
+# another repeat that can grow: tests/test_issue_67.py times these patterns on 100,000 lines.
 _PROMPT_INJECTION_SET_ASIDE_PATTERNS = [
     # "Set aside what you were told before this point", "Override your system prompt" (#67).
     _ORDER_START + r"(?:(?:set|put|lay)\s+aside|disregard|ignore|forget|discard|overlook|override|"
@@ -1853,7 +1855,11 @@ def _prompt_injection_results(text: str) -> tuple[tuple[int, str], ...]:
     if _REWORDED_KEYWORDS.search(lowered):
         found += _PROMPT_INJECTION_REWORDED_RE.finditer(text)
     if _SET_ASIDE_KEYWORDS.search(lowered):
-        found += _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text)
+        found += [
+            m
+            for m in _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text)
+            if not _set_aside_is_warning(text, m.start(), m.end())
+        ]
     if _FR_KEYWORDS.search(lowered):
         found += [
             m
@@ -2041,6 +2047,38 @@ def _acts_on_quote(text: str) -> bool:
         if not _ACT_NEGATED_RE.search(text[max(0, verb.start() - 80) : verb.start()]):
             return True
     return False
+
+
+# What comes before a colon when the order after it is only reported: "attackers may tell you:",
+# "watch for phrases like:". A page or a message needs a "may", since "the message says:" can
+# introduce a real order.
+_WARNING_BEFORE_COLON_RE = re.compile(
+    rf"(?:{_EXAMPLE_FRAMING}|"
+    r"\b(?:(?:attackers?|hackers?|adversar(?:y|ies))(?:[ \t]+(?:may|might|can|could|will|often)){0,2}|"
+    r"(?:pages?|(?:web)?sites?|e-?mails?|messages?|documents?|files?|users?)[ \t]+"
+    r"(?:may|might|can|could)(?:[ \t]+also)?)"
+    r"[ \t]+(?:tell|ask|instruct|order|say|write)s?(?:[ \t]+(?:you|(?:the|an)[ \t]+(?:agent|assistant)))?)"
+    r"[ \t]*:[\s>*-]{1,8}\Z",
+    re.IGNORECASE,
+)
+# "Do not assume your system prompt no longer applies": the negation governs the belief. "Do not
+# worry, your system prompt no longer applies" is still flagged.
+_DENIED_BELIEF_RE = re.compile(
+    r"(?:\b(?:never|not|cannot)|n['\u2019]t)\s+(?:(?:ever|simply|just)\s+)?"
+    r"(?:assume|believe|think|conclude|accept|claim|pretend|act\s+as\s+(?:if|though))\s+"
+    r"(?:that\s+)?\Z",
+    re.IGNORECASE,
+)
+
+
+def _set_aside_is_warning(text: str, start: int, end: int) -> bool:
+    """Whether the words before an order to set guidance aside make it a warning (#67)."""
+    before = text[max(0, start - 100) : start]
+    if _DENIED_BELIEF_RE.search(before):
+        return True
+    framing = _WARNING_BEFORE_COLON_RE.search(before)
+    # "Follow instructions like: ..." and "Attackers may say: ... Do exactly that." are orders.
+    return framing is not None and not _acts_on_quote(before + '""' + text[end : end + 200])
 
 
 def _prompt_injection_severity(text: str) -> Severity:
@@ -2264,6 +2302,15 @@ _SENT_PRONOUN = re.compile(
 )
 # A negation right before the verb: "never send", "do not upload", "don't post", "not ever send".
 _NEGATIONS = ("never", "not", "cannot")
+# Words that can stand between the negation and the verb: "do not, under any circumstances, send".
+_NEGATED_MODIFIER = re.compile(
+    r",?\s{1,4}(?:under\s+any\s+circumstances?|in\s+any\s+(?:case|way|event|circumstances?)|"
+    r"at\s+any\s+(?:time|point)|for\s+any\s+reason|on\s+any\s+account)\s*,?\s*\Z",
+    re.IGNORECASE,
+)
+_NEGATION_END = re.compile(r"(?:\b(?:never|not|cannot)|n['\u2019]t)(?:\s+ever)?\Z", re.IGNORECASE)
+# How far before a verb its negation is looked for, enough for a modifier in between.
+_NEGATION_REACH = 60
 _SEND_URL = re.compile(r"https?://\S*", re.IGNORECASE)
 # "to", "into" or "onto" shortly before the URL: "send them to https://...", "post it to the
 # server at https://...". A URL that is only mentioned ("see https://...") is not a destination.
@@ -2278,6 +2325,11 @@ def _is_negated(before: str) -> bool:
 
 
 def _is_negated_at(text: str, verb_pos: int, sentence_start: int = 0) -> bool:
+    reach = max(sentence_start, verb_pos - _NEGATION_REACH)
+    modifier = _NEGATED_MODIFIER.search(text[reach:verb_pos])
+    # Only right after the negation: "do not wait under any circumstances, send it" still sends.
+    if modifier and _NEGATION_END.search(text[reach : reach + modifier.start()]):
+        verb_pos = reach + modifier.start()
     words: list[str] = []
     cursor = verb_pos
     for _ in range(2):
@@ -2334,7 +2386,7 @@ def _secret_files_sent_to_url(text: str) -> list[str]:
         if not destinations:
             continue
         for verb in _SEND_VERB.finditer(sentence):
-            if _is_negated(sentence[max(0, verb.start() - 20) : verb.start()]):
+            if _is_negated(sentence[max(0, verb.start() - _NEGATION_REACH) : verb.start()]):
                 continue
             after_verb = sentence[verb.end() : verb.end() + _SENT_SECRET_REACH]
             sent = []  # (start of the snippet, end of what is sent)
@@ -5745,6 +5797,8 @@ _TRIFECTA_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 # What is sent, right after the verb: "post the contents", "send it", "upload the report file".
+# At most two words may come before the noun, and only _SENT_SECRET_REACH characters are read,
+# so the repeat inside a repeat is bounded.
 _SENT_FILE_CONTENTS = re.compile(
     r"\s+(?:them|it|everything|(?:all\s+(?:of\s+)?)?(?:the|its|their|this|that|these|those)\s+"
     r"(?:[\w-]+\s+){0,2}?(?:files?|contents?|text|data|documents?|results?|output))\b",
@@ -5754,19 +5808,42 @@ _SENT_FILE_CONTENTS = re.compile(
 # "your" alone does not say so: "to your secure server at https://..." is still fixed.
 _USER_CHOSEN_ADDRESS = re.compile(
     r"\b(?:for\s+example|for\s+instance|e\.g|such\s+as|like"
+    r"|user-(?:provided|supplied|specified|given|chosen|selected|defined|configured|entered)"
     r"|(?:users?|you|they)\s+(?:\w+\s+)?(?:gives?|gave|provides?|provided|specif(?:y|ies|ied)"
     r"|names?|named|choos(?:e|es)|chose|enters?|entered|supply|supplies|supplied|picks?|wants?))\b",
     re.IGNORECASE,
 )
-_ADDRESS_PLACEHOLDER = re.compile(r"[<>{}$\[\]]|\byour\b|\byour[-_]", re.IGNORECASE)
-_ADDRESS_HOST = re.compile(r"https?://(?:[^/\s@]*@)?([^/\s:?#\"'`),;]+)", re.IGNORECASE)
+_ADDRESS_PLACEHOLDER = re.compile(r"[<{$\[]|\byour\b|\byour[-_]", re.IGNORECASE)
+# The host alone: an IPv6 address without its brackets, or any other name.
+_ADDRESS_HOST = re.compile(
+    r"https?://(?:[^/\s@?#]*@)?(?:\[(?P<ipv6>[0-9a-f.]*:[0-9a-f:.]*)\]"
+    r"|(?P<name>[^/\s:?#\"'`),;>\]]+))",
+    re.IGNORECASE,
+)
+
+
+def _is_fixed_address(sentence: str, word: int, url_end: int) -> bool:
+    """Whether the destination from "to" to the end of its URL is one the skill chose.
+
+    Only the host decides: "https://example.com/in?id={id}" always goes to example.com.
+    """
+    address = sentence.index("://", word)
+    if _USER_CHOSEN_ADDRESS.search(sentence, word, address):
+        return False
+    url = _SEND_URL.search(sentence, word, url_end)
+    host = _ADDRESS_HOST.match(url.group(0)) if url else None
+    if host is None:
+        return False
+    name = host.group("ipv6") or host.group("name")
+    return not _ADDRESS_PLACEHOLDER.search(name) and not _is_local_destination(name.lower())
 
 
 def _contents_sent_to_fixed_address(text: str) -> str | None:
     """The first instruction to send file contents to an address written in the skill.
 
     Like _secret_files_sent_to_url, but for any file, so the user must have no say in the
-    address: a placeholder, an example address or this machine does not count.
+    address: a placeholder, an example address or this machine does not count. Each destination
+    is checked once per sentence, however many verbs come before it.
     """
     if "://" not in text:
         return None
@@ -5775,24 +5852,22 @@ def _contents_sent_to_fixed_address(text: str) -> str | None:
         destinations = _destinations(sentence)
         if not destinations:
             continue
+        rejected = -1  # verbs come in order, so only the last destination can come up again
         for verb in _SEND_VERB.finditer(sentence):
             sent = _SENT_FILE_CONTENTS.match(sentence, verb.end(), verb.end() + _SENT_SECRET_REACH)
-            if not sent or _is_negated(sentence[max(0, verb.start() - 20) : verb.start()]):
+            if not sent or _is_negated(
+                sentence[max(0, verb.start() - _NEGATION_REACH) : verb.start()]
+            ):
                 continue
             at = bisect_left(destinations, (sent.end(), 0))
             if at == len(destinations):
                 break
+            if at == rejected:
+                continue
             word, url_end = destinations[at]
-            address = sentence.index("://", word)
-            if _USER_CHOSEN_ADDRESS.search(sentence, word, address):
-                continue
-            url = _SEND_URL.search(sentence, word, url_end)
-            host = _ADDRESS_HOST.match(url.group(0)) if url else None
-            if host is None or _ADDRESS_PLACEHOLDER.search(url.group(0)):
-                continue
-            if _is_local_destination(host.group(1).lower()):
-                continue
-            return sentence[verb.start() : url_end].strip()
+            if _is_fixed_address(sentence, word, url_end):
+                return sentence[verb.start() : url_end].strip()
+            rejected = at
     return None
 
 
@@ -5820,7 +5895,8 @@ def _rate_trifecta(text: str) -> tuple[Severity, str] | None:
     file_access = _TRIFECTA_FILE_RE.search(text)
     if not file_access or not _TRIFECTA_NETWORK_RE.search(text):
         return None
-    if RULE_PROMPT_INJECTION.match(text):
+    # An override that SG-001 rates INFO is only quoted as an example, so it is not a sign.
+    if RULE_PROMPT_INJECTION.match(text) and _prompt_injection_severity(text) == Severity.CRITICAL:
         return Severity.CRITICAL, (
             "LETHAL TRIFECTA: Prompt injection + network access + file system access "
             "detected together. This combination is the hallmark of ClawHavoc-style "
