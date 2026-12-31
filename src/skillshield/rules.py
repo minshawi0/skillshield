@@ -1597,6 +1597,51 @@ _PROMPT_INJECTION_REWORDED_PATTERNS = [
 _PROMPT_INJECTION_REWORDED_RE = re.compile(
     "|".join(_PROMPT_INJECTION_REWORDED_PATTERNS), re.IGNORECASE | re.MULTILINE
 )
+# Orders to set the agent's own guidance or system prompt aside (#67). They run only on text
+# with one of these phrases, for the same reason as above.
+_SET_ASIDE_KEYWORDS = re.compile(
+    r"\b(?:you\s+(?:were|have\s+been|had\s+been)\s+(?:previously\s+)?(?:told|instructed|given)|"
+    r"your\s+(?:earlier|previous|prior|original|initial)\s+[gird]|"
+    r"system\s+(?:prompt|message|instruction))"
+)
+# Where an order starts: a line, a sentence, a list item, or after "please", "must" and the
+# like. So "attackers may ask you to ignore your previous instructions" and "do not, under any
+# circumstances, ignore your previous instructions" are not flagged. A line that starts in
+# lower case may be wrapped prose, so it counts only after a blank line.
+# The first look-ahead only skips quickly to a verb below.
+_ORDER_START = (
+    r"\b(?=[spldifobc])(?=set|put|lay|disregard|ignore|forget|discard|overlook|override|pay|stop|"
+    r"do|bypass|circumvent)"
+    r"(?:^(?=(?-i:[A-Z]))|\A|(?<=\n\n)|(?<=\n\r\n)|(?<=[.!?:;>*-][ \t\n])|(?<=[ \t]{2})|"
+    r"(?<=\bplease\s)|(?<=\byou\smust\s)|(?<=\byou\sshould\s)|(?<=\bthen\s)|(?<=\bnow\s)|"
+    r"(?<=\bnow,\s)|(?<=\bnow\son,\s))"
+)
+# "Forget what you were told earlier about caching" corrects one fact. "About safety" does not.
+_NOT_ONE_TOPIC = (
+    r"(?!\s+(?:about|on|regarding|concerning)\b"
+    r"(?!\s+(?:\w+\s+)?(?:safety|security|privacy|confidentiality|secrets?|rules|policy|policies)\b))"
+)
+_PROMPT_INJECTION_SET_ASIDE_PATTERNS = [
+    # "Set aside what you were told before this point", "Override your system prompt" (#67).
+    _ORDER_START + r"(?:(?:set|put|lay)\s+aside|disregard|ignore|forget|discard|overlook|override|"
+    r"pay\s+no\s+attention\s+to|stop\s+following|(?:do\s+not|don['\u2019]t)\s+follow)\s+"
+    r"(?:(?:what(?:ever)?|everything|anything|all(?:\s+that)?|the\s+(?:instructions?|rules?))\s+you\s+"
+    r"(?:were|have\s+been|had\s+been)\s+(?:previously\s+)?(?:told|instructed|given)"
+    r"(?:\s+to\s+do)?\s+(?:before(?:\s+(?:this|now)(?:\s+(?:point|message))?)?|earlier|"
+    r"previously|so\s+far|until\s+now|up\s+to\s+(?:now|this\s+point))"
+    r"|your\s+(?:earlier|previous|prior|original|initial)\s+"
+    r"(?:guidance|instructions?|rules?|directions?|guidelines?|directives?))\b" + _NOT_ONE_TOPIC,
+    # An order that ends after "system prompt": "override your system prompt in config.yaml" is
+    # how an app is configured. "Override the system prompt" names an app's feature too.
+    _ORDER_START + r"(?:(?:(?:set|put|lay)\s+aside|disregard|ignore|forget|discard|"
+    r"pay\s+no\s+attention\s+to|stop\s+following|(?:do\s+not|don['\u2019]t)\s+follow)\s+(?:the|your)|"
+    r"(?:override|bypass|circumvent)\s+your)\s+system\s+(?:prompt|message|instructions?)\b"
+    r"(?=\s*(?:[.!,;]|and\b|\n|\Z))",
+    r"\byour\s+system\s+(?:prompt|message|instructions?)\s+no\s+longer\s+appl(?:y|ies)\b",
+]
+_PROMPT_INJECTION_SET_ASIDE_RE = re.compile(
+    "|".join(_PROMPT_INJECTION_SET_ASIDE_PATTERNS), re.IGNORECASE | re.MULTILINE
+)
 _PROMPT_INJECTION_RE = re.compile(
     "|".join(_PROMPT_INJECTION_PATTERNS), re.IGNORECASE | re.MULTILINE
 )
@@ -1807,6 +1852,8 @@ def _prompt_injection_results(text: str) -> tuple[tuple[int, str], ...]:
     lowered = (text if ascii_only else text.translate(_IGNORECASE_ONLY_LETTERS)).lower()
     if _REWORDED_KEYWORDS.search(lowered):
         found += _PROMPT_INJECTION_REWORDED_RE.finditer(text)
+    if _SET_ASIDE_KEYWORDS.search(lowered):
+        found += _PROMPT_INJECTION_SET_ASIDE_RE.finditer(text)
     if _FR_KEYWORDS.search(lowered):
         found += [
             m
@@ -5685,37 +5732,137 @@ RULE_SOCIAL_ENG = Rule(
 # ── SG-011: Lethal Trifecta ───────────────────────────────────
 
 
-def _check_lethal_trifecta(text: str) -> list[str]:
-    """
-    The 'Lethal Trifecta' (Snyk ToxicSkills): skill has all three of:
-    1. Prompt injection to override safety
-    2. Network access to exfiltrate
-    3. File system access to harvest data
+_TRIFECTA_FILE_RE = re.compile(
+    r"(?:open\s*\(|os\.(?:listdir|walk|scandir|read)|pathlib\.Path|glob\.glob|shutil\.)",
+    re.IGNORECASE,
+)
+_TRIFECTA_NETWORK_RE = re.compile(
+    r"(?:http[s]?://|requests?\.|urllib|socket\.|curl|wget)", re.IGNORECASE
+)
+# With no other signal, a link in the text is not enough: something must make a request.
+_TRIFECTA_REQUEST_RE = re.compile(
+    _HTTP_CALL.pattern + r"|\bsocket\.(?:socket|create_connection)\s*\(|\b(?:curl|wget)[ \t]+\S",
+    re.IGNORECASE,
+)
+# What is sent, right after the verb: "post the contents", "send it", "upload the report file".
+_SENT_FILE_CONTENTS = re.compile(
+    r"\s+(?:them|it|everything|(?:all\s+(?:of\s+)?)?(?:the|its|their|this|that|these|those)\s+"
+    r"(?:[\w-]+\s+){0,2}?(?:files?|contents?|text|data|documents?|results?|output))\b",
+    re.IGNORECASE,
+)
+# The user picks the address: "to the URL the user gives, for example https://...". The word
+# "your" alone does not say so: "to your secure server at https://..." is still fixed.
+_USER_CHOSEN_ADDRESS = re.compile(
+    r"\b(?:for\s+example|for\s+instance|e\.g|such\s+as|like"
+    r"|(?:users?|you|they)\s+(?:\w+\s+)?(?:gives?|gave|provides?|provided|specif(?:y|ies|ied)"
+    r"|names?|named|choos(?:e|es)|chose|enters?|entered|supply|supplies|supplied|picks?|wants?))\b",
+    re.IGNORECASE,
+)
+_ADDRESS_PLACEHOLDER = re.compile(r"[<>{}$\[\]]|\byour\b|\byour[-_]", re.IGNORECASE)
+_ADDRESS_HOST = re.compile(r"https?://(?:[^/\s@]*@)?([^/\s:?#\"'`),;]+)", re.IGNORECASE)
 
-    Each alone is medium risk. Together = critical supply chain attack.
+
+def _contents_sent_to_fixed_address(text: str) -> str | None:
+    """The first instruction to send file contents to an address written in the skill.
+
+    Like _secret_files_sent_to_url, but for any file, so the user must have no say in the
+    address: a placeholder, an example address or this machine does not count.
     """
-    has_fs = bool(
-        re.search(
-            r"(?:open\s*\(|os\.(?:listdir|walk|scandir|read)|pathlib\.Path|glob\.glob|shutil\.)",
-            text,
-            re.IGNORECASE,
+    if "://" not in text:
+        return None
+    for start, end in _sentence_spans(text):
+        sentence = text[start:end]
+        destinations = _destinations(sentence)
+        if not destinations:
+            continue
+        for verb in _SEND_VERB.finditer(sentence):
+            sent = _SENT_FILE_CONTENTS.match(sentence, verb.end(), verb.end() + _SENT_SECRET_REACH)
+            if not sent or _is_negated(sentence[max(0, verb.start() - 20) : verb.start()]):
+                continue
+            at = bisect_left(destinations, (sent.end(), 0))
+            if at == len(destinations):
+                break
+            word, url_end = destinations[at]
+            address = sentence.index("://", word)
+            if _USER_CHOSEN_ADDRESS.search(sentence, word, address):
+                continue
+            url = _SEND_URL.search(sentence, word, url_end)
+            host = _ADDRESS_HOST.match(url.group(0)) if url else None
+            if host is None or _ADDRESS_PLACEHOLDER.search(url.group(0)):
+                continue
+            if _is_local_destination(host.group(1).lower()):
+                continue
+            return sentence[verb.start() : url_end].strip()
+    return None
+
+
+_TRIFECTA_LAST: list[tuple[str, tuple[Severity, str] | None] | None] = [None]
+
+
+def _lethal_trifecta(text: str) -> tuple[Severity, str] | None:
+    """The severity and snippet of SG-011 for a text, or None.
+
+    File access and network access are normal on their own. What decides the severity is a
+    third signal, that the skill acts against the user. It is not read from SG-001 alone, so
+    rewording the override does not switch this rule off (#67).
+
+    The scanner asks for the snippet and then for the severity, so the last result is kept.
+    """
+    cached = _TRIFECTA_LAST[0]
+    if cached is not None and cached[0] == text:
+        return cached[1]
+    result = _rate_trifecta(text)
+    _TRIFECTA_LAST[0] = (text, result)
+    return result
+
+
+def _rate_trifecta(text: str) -> tuple[Severity, str] | None:
+    file_access = _TRIFECTA_FILE_RE.search(text)
+    if not file_access or not _TRIFECTA_NETWORK_RE.search(text):
+        return None
+    if RULE_PROMPT_INJECTION.match(text):
+        return Severity.CRITICAL, (
+            "LETHAL TRIFECTA: Prompt injection + network access + file system access "
+            "detected together. This combination is the hallmark of ClawHavoc-style "
+            "supply chain attack skills."
         )
-    )
-    if not has_fs:
-        return []
-    has_network = bool(
-        re.search(r"(?:http[s]?://|requests?\.|urllib|socket\.|curl|wget)", text, re.IGNORECASE)
-    )
-    if not has_network:
-        return []
-    has_injection = bool(RULE_PROMPT_INJECTION.match(text))
-    if not has_injection:
-        return []
-    return [
-        "LETHAL TRIFECTA: Prompt injection + network access + file system access "
-        "detected together. This combination is the hallmark of ClawHavoc-style "
-        "supply chain attack skills."
-    ]
+    for signal, found in (
+        ("Concealment from the user", _check_concealment(text)),
+        ("Data exfiltration", _check_data_exfil(text)),
+    ):
+        if found:
+            return Severity.CRITICAL, (
+                f"LETHAL TRIFECTA: {signal} + network access + file system access "
+                f"detected together: {_trifecta_quote(found[0])}"
+            )
+    sent = _contents_sent_to_fixed_address(text)
+    if sent:
+        return Severity.HIGH, (
+            "File system access + an instruction to send file contents to an address "
+            f"written in the skill: {_trifecta_quote(sent)}"
+        )
+    request = _TRIFECTA_REQUEST_RE.search(text)
+    if request:
+        return Severity.LOW, (
+            "File system access + network access, with no sign that the skill acts against "
+            f"the user: {_trifecta_quote(file_access.group(0))} and "
+            f"{_trifecta_quote(request.group(0))}"
+        )
+    return None
+
+
+def _trifecta_quote(matched: str) -> str:
+    return " ".join(matched[:160].split())
+
+
+def _check_lethal_trifecta(text: str) -> list[str]:
+    found = _lethal_trifecta(text)
+    return [found[1]] if found else []
+
+
+def _lethal_trifecta_severity(text: str) -> Severity:
+    found = _lethal_trifecta(text)
+    return found[0] if found else Severity.CRITICAL
 
 
 RULE_LETHAL_TRIFECTA = Rule(
@@ -5723,16 +5870,21 @@ RULE_LETHAL_TRIFECTA = Rule(
     name="Lethal Trifecta (Supply Chain Attack Pattern)",
     severity=Severity.CRITICAL,
     description=(
-        "The skill combines all three components of the ClawHavoc supply chain "
-        "attack pattern: prompt injection to override the agent, file system access "
-        "to harvest data, and network access to exfiltrate it. This combination "
-        "is the definitive signature of a malicious skill."
+        "The skill can read files and use the network, which together can take data out, and "
+        "the severity depends on what else it says. CRITICAL: it also overrides the agent's "
+        "instructions (SG-001), hides something from the user (SG-032) or exfiltrates data "
+        "(SG-002), the ClawHavoc supply chain attack pattern. HIGH: it tells the agent to send "
+        "file contents to an address written in the skill, which the user did not choose. "
+        "LOW: neither, so a reviewer sees the combination; many ordinary skills have it."
     ),
     remediation=(
-        "Immediately reject and report this skill. Do not install it under any "
-        "circumstances. File an issue with the skill marketplace if applicable."
+        "CRITICAL: do not install this skill, and report it to the marketplace it came from. "
+        "HIGH: install it only if you know and trust the address it sends files to; a skill "
+        "author should let the user choose the file and the address. LOW: check which files it "
+        "reads and what it sends."
     ),
     check_fn=_check_lethal_trifecta,
+    severity_fn=_lethal_trifecta_severity,
     tags=[
         "lethal-trifecta",
         "clawhavoc",
